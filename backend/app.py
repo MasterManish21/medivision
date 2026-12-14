@@ -24,27 +24,40 @@ app = Flask(__name__)
 CORS(app, resources={r"/*": {"origins": "*"}})
 
 # -------------------------------------------------------
-#  Configure AI providers
+#  Configure AI providers (Gemini & Groq Dual Integration)
 # -------------------------------------------------------
+AI_PROVIDER = os.getenv("AI_PROVIDER", "auto").strip().lower()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
+
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
-GROQ_VISION_MODEL = os.getenv("GROQ_VISION_MODEL", "meta-llama/llama-4-scout-17b-16e-instruct")
-GROQ_CHAT_MODEL = os.getenv("GROQ_CHAT_MODEL", "llama-3.1-8b-instant")
-GROQ_TRIAGE_MODEL = os.getenv("GROQ_TRIAGE_MODEL", GROQ_CHAT_MODEL)
+GROQ_VISION_MODEL = os.getenv("GROQ_VISION_MODEL", "openai/gpt-oss-20b").strip()
+GROQ_CHAT_MODEL = os.getenv("GROQ_CHAT_MODEL", "openai/gpt-oss-20b").strip()
+GROQ_TRIAGE_MODEL = os.getenv("GROQ_TRIAGE_MODEL", GROQ_CHAT_MODEL).strip()
 
-VISION_AI_ENABLED = bool(GROQ_API_KEY)
-CHAT_AI_ENABLED = bool(GROQ_API_KEY)
-
+gemini_client = None
 if GEMINI_API_KEY:
-    gemini_client = genai.Client(api_key=GEMINI_API_KEY)
+    try:
+        gemini_client = genai.Client(api_key=GEMINI_API_KEY)
+        print("Gemini client successfully initialized.")
+    except Exception as e:
+        print(f"Warning: Failed to initialize Gemini client: {e}")
+
+groq_client = None
+if GROQ_API_KEY:
+    try:
+        groq_client = Groq(api_key=GROQ_API_KEY)
+        print("Groq client successfully initialized.")
+    except Exception as e:
+        print(f"Warning: Failed to initialize Groq client: {e}")
+
+VISION_AI_ENABLED = bool(gemini_client or groq_client)
+CHAT_AI_ENABLED = bool(gemini_client or groq_client)
 
 if not VISION_AI_ENABLED:
-    print("WARNING: GROQ_API_KEY not set -- /predict will run in MOCK mode.")
-
-if CHAT_AI_ENABLED:
-    groq_client = Groq(api_key=GROQ_API_KEY)
-else:
-    print("WARNING: GROQ_API_KEY not set -- /chat and /symptom-check will use fallback mode.")
+    print("WARNING: Neither Gemini nor Groq configured -- /predict will run in MOCK mode.")
+if not CHAT_AI_ENABLED:
+    print("WARNING: Neither Gemini nor Groq configured -- /chat and /symptom-check will use fallback mode.")
 
 # -------------------------------------------------------
 #  Medical Query Validator
@@ -565,7 +578,7 @@ def predict():
     if ext not in allowed:
         return jsonify({"error": f"Unsupported file type: .{ext}"}), 415
 
-    # Offline mock mode
+    # Offline mock mode if neither AI is available
     if not VISION_AI_ENABLED:
         time.sleep(1.8)
         result = random.choice(MOCK_RESULTS)
@@ -584,31 +597,68 @@ def predict():
         if max(pil_img.size) > MAX_DIM:
             pil_img.thumbnail((MAX_DIM, MAX_DIM), Image.LANCZOS)
 
-        # Convert PIL image back to bytes for the new SDK
-        buf = io.BytesIO()
-        pil_img.save(buf, format="PNG")
-        img_bytes = buf.getvalue()
+        def _analyze_with_gemini():
+            if not gemini_client:
+                raise ValueError("Gemini client is not initialized")
+            resp = gemini_client.models.generate_content(
+                model=GEMINI_MODEL,
+                contents=[pil_img, VISION_PROMPT],
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    temperature=0.2,
+                ),
+            )
+            return json.loads(_extract_json_object(resp.text or ""))
 
-        img_b64 = base64.b64encode(img_bytes).decode("utf-8")
-        data_uri = f"data:image/png;base64,{img_b64}"
+        def _analyze_with_groq():
+            if not groq_client:
+                raise ValueError("Groq client is not initialized")
+            buf = io.BytesIO()
+            pil_img.save(buf, format="PNG")
+            img_b64 = base64.b64encode(buf.getvalue()).decode("utf-8")
+            data_uri = f"data:image/png;base64,{img_b64}"
 
-        response = groq_client.chat.completions.create(
-            model=GROQ_VISION_MODEL,
-            messages=[
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": VISION_PROMPT},
-                        {"type": "image_url", "image_url": {"url": data_uri}},
-                    ],
-                }
-            ],
-            temperature=0.2,
-            response_format={"type": "json_object"},
-        )
+            resp = groq_client.chat.completions.create(
+                model=GROQ_VISION_MODEL,
+                messages=[
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": VISION_PROMPT},
+                            {"type": "image_url", "image_url": {"url": data_uri}},
+                        ],
+                    }
+                ],
+                temperature=0.2,
+                response_format={"type": "json_object"},
+            )
+            return json.loads(_extract_json_object(resp.choices[0].message.content or ""))
 
-        cleaned = _extract_json_object(response.choices[0].message.content or "")
-        result  = json.loads(cleaned)
+        # Provider priority order
+        if AI_PROVIDER == "groq":
+            candidates = [("groq", _analyze_with_groq), ("gemini", _analyze_with_gemini)]
+        else: # "auto" or "gemini" (Gemini has superior native multimodal image reasoning)
+            candidates = [("gemini", _analyze_with_gemini), ("groq", _analyze_with_groq)]
+
+        result = None
+        used_provider = None
+        last_error = None
+
+        for name, func in candidates:
+            try:
+                result = func()
+                used_provider = name
+                break
+            except Exception as e:
+                print(f"[predict] {name} vision failed: {e}")
+                last_error = e
+
+        if not result:
+            # Fallback to mock if providers fail (e.g., quota or network)
+            print(f"[predict] All AI providers failed ({last_error}). Falling back to mock result.")
+            time.sleep(1.0)
+            mock_res = random.choice(MOCK_RESULTS)
+            return jsonify({**mock_res, "status": "success", "mode": "mock-fallback"}), 200
 
         result.setdefault("severity",        "Unknown")
         result.setdefault("findings",        [])
@@ -619,7 +669,7 @@ def predict():
             "This analysis is AI-generated for informational purposes only. "
             "Always consult a qualified physician.")
 
-        return jsonify({**result, "status": "success", "mode": "ai"}), 200
+        return jsonify({**result, "status": "success", "mode": "ai", "provider": used_provider}), 200
 
     except json.JSONDecodeError as e:
         print(f"[predict] JSON parse error: {e}")
@@ -675,33 +725,80 @@ def chat():
     if not CHAT_AI_ENABLED:
         time.sleep(0.8)
         return jsonify({
-            "reply": "I am currently in fallback mode. Add GROQ_API_KEY to backend/.env to enable live AI chat.",
+            "reply": "I am currently in fallback mode. Add GEMINI_API_KEY or GROQ_API_KEY to backend/.env to enable live AI chat.",
             "mode": "mock",
         }), 200
 
     try:
         history = _chat_histories.get(session_id, [])
 
-        messages = [{"role": "system", "content": CHATBOT_SYSTEM}]
+        system_text = CHATBOT_SYSTEM
         if context_block:
-            messages.append({"role": "system", "content": context_block})
-        messages.extend(history)
-        messages.append({"role": "user", "content": user_msg})
+            system_text = f"{CHATBOT_SYSTEM}\n\n{context_block}"
 
-        response = groq_client.chat.completions.create(
-            model=GROQ_CHAT_MODEL,
-            messages=messages,
-            temperature=0.5,
-        )
+        def _chat_with_gemini():
+            if not gemini_client:
+                raise ValueError("Gemini client is not initialized")
+            contents = []
+            for msg in history:
+                role = "model" if msg.get("role") == "assistant" else "user"
+                contents.append(types.Content(role=role, parts=[types.Part.from_text(text=msg.get("content", ""))]))
+            contents.append(types.Content(role="user", parts=[types.Part.from_text(text=user_msg)]))
+            resp = gemini_client.models.generate_content(
+                model=GEMINI_MODEL,
+                contents=contents,
+                config=types.GenerateContentConfig(
+                    system_instruction=system_text,
+                    temperature=0.5,
+                ),
+            )
+            return (resp.text or "").strip()
 
-        reply = (response.choices[0].message.content or "").strip()
+        def _chat_with_groq():
+            if not groq_client:
+                raise ValueError("Groq client is not initialized")
+            messages = [{"role": "system", "content": system_text}]
+            messages.extend(history)
+            messages.append({"role": "user", "content": user_msg})
+            resp = groq_client.chat.completions.create(
+                model=GROQ_CHAT_MODEL,
+                messages=messages,
+                temperature=0.5,
+            )
+            return (resp.choices[0].message.content or "").strip()
+
+        # Provider priority order
+        if AI_PROVIDER == "gemini":
+            chat_candidates = [("gemini", _chat_with_gemini), ("groq", _chat_with_groq)]
+        elif AI_PROVIDER == "groq":
+            chat_candidates = [("groq", _chat_with_groq), ("gemini", _chat_with_gemini)]
+        else: # auto: prefer Groq for ultra-fast chat, fallback to Gemini
+            chat_candidates = [("groq", _chat_with_groq), ("gemini", _chat_with_gemini)]
+
+        reply = None
+        used_provider = None
+
+        for name, func in chat_candidates:
+            try:
+                reply = func()
+                if reply:
+                    used_provider = name
+                    break
+            except Exception as e:
+                print(f"[chat] {name} chat failed: {e}")
+
+        if not reply:
+            return jsonify({
+                "reply": _chat_fallback_reply(user_msg),
+                "mode": "mock-fallback",
+            }), 200
 
         # Persist history (cap at 20 turns to avoid token bloat)
         history.append({"role": "user", "content": user_msg})
         history.append({"role": "assistant", "content": reply})
         _chat_histories[session_id] = history[-20:]
 
-        return jsonify({"reply": reply, "mode": "ai"}), 200
+        return jsonify({"reply": reply, "mode": "ai", "provider": used_provider}), 200
 
     except Exception as e:
         print(f"[chat] Error: {e}")
@@ -808,19 +905,55 @@ def symptom_check():
     try:
         prompt = SYMPTOM_PROMPT_TEMPLATE.format(symptoms=symptoms)
 
-        response = groq_client.chat.completions.create(
-            model=GROQ_TRIAGE_MODEL,
-            messages=[
-                {"role": "system", "content": SYMPTOM_SYSTEM_INSTRUCTION},
-                {"role": "user", "content": prompt},
-            ],
-            temperature=0.2,
-            response_format={"type": "json_object"},
-        )
+        def _triage_with_gemini():
+            if not gemini_client:
+                raise ValueError("Gemini client is not initialized")
+            resp = gemini_client.models.generate_content(
+                model=GEMINI_MODEL,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    system_instruction=SYMPTOM_SYSTEM_INSTRUCTION,
+                    response_mime_type="application/json",
+                    temperature=0.2,
+                ),
+            )
+            cleaned = _extract_json_object(resp.text or "")
+            return json.loads(cleaned)
 
-        reply_text = response.choices[0].message.content or ""
-        cleaned = _extract_json_object(reply_text)
-        result  = json.loads(cleaned)
+        def _triage_with_groq():
+            if not groq_client:
+                raise ValueError("Groq client is not initialized")
+            resp = groq_client.chat.completions.create(
+                model=GROQ_TRIAGE_MODEL,
+                messages=[
+                    {"role": "system", "content": SYMPTOM_SYSTEM_INSTRUCTION},
+                    {"role": "user", "content": prompt},
+                ],
+                temperature=0.2,
+                response_format={"type": "json_object"},
+            )
+            cleaned = _extract_json_object(resp.choices[0].message.content or "")
+            return json.loads(cleaned)
+
+        if AI_PROVIDER == "gemini":
+            triage_candidates = [("gemini", _triage_with_gemini), ("groq", _triage_with_groq)]
+        elif AI_PROVIDER == "groq":
+            triage_candidates = [("groq", _triage_with_groq), ("gemini", _triage_with_gemini)]
+        else: # auto: prefer Groq for ultra-fast triage, fallback to Gemini
+            triage_candidates = [("groq", _triage_with_groq), ("gemini", _triage_with_gemini)]
+
+        result = None
+        for name, func in triage_candidates:
+            try:
+                result = func()
+                if result:
+                    break
+            except Exception as e:
+                print(f"[symptom-check] {name} triage failed: {e}")
+
+        if not result:
+            return jsonify(_rule_based_symptom_triage(symptoms, detected_language)), 200
+
         normalized = _normalize_triage_response(result, symptoms, detected_language)
         return jsonify(normalized), 200
 
@@ -838,14 +971,18 @@ def symptom_check():
 @app.route("/health", methods=["GET"])
 def health():
     return jsonify({
-        "status":     "ok",
-        "version":    "2.0.0",
+        "status": "ok",
+        "version": "2.1.0",
+        "provider_setting": AI_PROVIDER,
+        "gemini_active": bool(gemini_client),
+        "groq_active": bool(groq_client),
         "vision_ai_enabled": VISION_AI_ENABLED,
         "chat_ai_enabled": CHAT_AI_ENABLED,
-        "vision_model": GROQ_VISION_MODEL,
-        "chat_model": GROQ_CHAT_MODEL,
-        "triage_model": GROQ_TRIAGE_MODEL,
-        "endpoints":  ["/predict", "/chat", "/symptom-check", "/health", "/diseases"],
+        "gemini_model": GEMINI_MODEL,
+        "groq_vision_model": GROQ_VISION_MODEL,
+        "groq_chat_model": GROQ_CHAT_MODEL,
+        "groq_triage_model": GROQ_TRIAGE_MODEL,
+        "endpoints": ["/predict", "/chat", "/symptom-check", "/health", "/diseases"],
     }), 200
 
 
@@ -875,7 +1012,8 @@ def diseases():
 if __name__ == "__main__":
     print(
         "Medivision backend starting -- "
-        f"Vision AI: {'ON' if VISION_AI_ENABLED else 'OFF (MOCK)'} | "
-        f"Chat/Triage AI: {'ON' if CHAT_AI_ENABLED else 'OFF (FALLBACK)'}"
+        f"Provider Setting: {AI_PROVIDER} | "
+        f"Gemini: {'ON' if gemini_client else 'OFF'} | "
+        f"Groq: {'ON' if groq_client else 'OFF'}"
     )
     app.run(debug=True, port=5000)
